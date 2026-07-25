@@ -1,4 +1,7 @@
+import { motion } from "framer-motion";
+import { ArrowLeft } from "lucide-react";
 import { useEffect, useRef } from "react";
+import { Link } from "react-router-dom";
 
 import { cn } from "../lib/utils";
 import type { AgentTool, VoiceAssistantSelectorOption, VoiceAssistantTheme } from "../types";
@@ -37,6 +40,8 @@ export interface EventPageProps {
   introText?: string;
   introImage?: string;
   introImageAlt?: string;
+  backTo?: string;
+  backLabel?: string;
 }
 
 export default function EventPage({
@@ -71,7 +76,9 @@ export default function EventPage({
   agents,
   introText,
   introImage,
-  introImageAlt
+  introImageAlt,
+  backTo,
+  backLabel = "Back"
 }: Readonly<EventPageProps>) {
   const hamsaLogoSrc = logoVariant === "light"
     ? "/made-by-hamsa.svg"
@@ -237,6 +244,24 @@ export default function EventPage({
 
       {/* Content Container */}
       <div className="relative z-20 flex h-full flex-col">
+        {backTo && (
+          <motion.div
+            className="absolute left-4 top-5 z-40 sm:left-6 sm:top-7 lg:left-8 lg:top-8"
+            initial={{ opacity: 0, x: -12 }}
+            animate={{ opacity: 1, x: 0 }}
+            transition={{ delay: 0.35, duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+          >
+            <Link
+              to={backTo}
+              aria-label={backLabel}
+              className="group inline-flex items-center gap-2 rounded-full border border-white/20 bg-black/35 px-3 py-2 text-sm text-white/90 backdrop-blur-md transition-colors hover:border-[#C9A227]/60 hover:bg-black/50 hover:text-white"
+            >
+              <ArrowLeft className="h-4 w-4 transition-transform duration-300 group-hover:-translate-x-0.5" />
+              <span className="hidden sm:inline">{backLabel}</span>
+            </Link>
+          </motion.div>
+        )}
+
         {/* Desktop Layout */}
         <div className="hidden h-full lg:flex lg:flex-col">
           {/* Logo - top center */}
