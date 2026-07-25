@@ -1,0 +1,98 @@
+[data-lk-theme="default"] {
+  color-scheme: dark;
+  --lk-bg: #111;
+  --lk-bg2: #1e1e1e;
+  --lk-bg3: #2b2b2b;
+  --lk-bg4: #373737;
+  --lk-bg5: #444;
+  --lk-fg: #fff;
+  --lk-fg2: #f5f5f5;
+  --lk-fg3: #ebebeb;
+  --lk-fg4: #e0e0e0;
+  --lk-fg5: #d6d6d6;
+  --lk-border-color: hsla(0, 0%, 100%, 0.1);
+  --lk-accent-fg: #fff;
+  --lk-accent-bg: #1f8cf9;
+  --lk-drop-shadow: hsla(0, 0%, 100%, 0.2) 0px 0px 24px;
+}
+
+:root {
+  --lk-va-bar-width: 60px;
+  --lk-va-bar-border-radius: 36px;
+}
+
+.lk-audio-bar-visualizer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  background: var(--lk-va-background, var(--lk-bg));
+  gap: 16px;
+}
+
+.lk-audio-bar-visualizer > .lk-audio-bar {
+  transform-origin: "center";
+  height: 100%;
+  width: var(--lk-va-bar-width, 12px);
+  border-radius: var(--lk-va-bar-border-radius, 32px);
+  background-color: var(--lk-va-bar-bg, hsla(0, 0%, 100%, 0.05));
+  transition: background-color 0.25s ease-out;
+}
+
+.lk-audio-bar-visualizer > .lk-audio-bar.lk-highlighted,
+.lk-audio-bar-visualizer > [data-lk-highlighted="true"],
+.lk-audio-bar-visualizer[data-lk-va-state="speaking"] > .lk-audio-bar {
+  background-color: var(--lk-va-highlight-bg, #97de00);
+  filter: drop-shadow(var(--lk-drop-shadow, rgba(255, 255, 255, 0.2) 0 0 24px));
+  transition: none;
+}
+
+.lk-audio-bar-visualizer[data-lk-va-state="thinking"] {
+  transition: background-color 0.15s ease-out;
+}
+
+.agent-visualizer .lk-audio-bar {
+  width: 60px;
+}
+
+.agent-visualizer.lk-audio-bar-visualizer {
+  gap: 20px;
+}
+
+@media (max-width: 768px) {
+  .agent-visualizer .lk-audio-bar {
+    width: 54px !important;
+  }
+}
+
+@media (max-width: 375px) {
+  .agent-visualizer .lk-audio-bar {
+    width: 60px !important;
+  }
+
+  .agent-visualizer .lk-audio-bar-visualizer {
+    gap: 7px !important;
+  }
+}
+
+.agent-visualizer .lk-audio-bar[data-lk-highlighted="true"] {
+  background: var(--lk-va-highlight-bg, #97de00);
+  filter: drop-shadow(0 0 40px rgba(255, 255, 255, 0.5));
+  z-index: 50;
+}
+
+.lk-audio-bar[data-lk-highlighted="false"] {
+  background-color: var(--black-400, #737373);
+  filter: drop-shadow(0 0 40px rgba(255, 255, 255, 0));
+  z-index: 25;
+}
+
+/* Bar styles using CSS variables */
+.lk-audio-bar {
+  transform-origin: center;
+  width: var(--lk-va-bar-width, 12px);
+  border-radius: var(--lk-va-bar-border-radius, 32px);
+  background-color: var(--lk-va-bar-bg, hsla(0, 0%, 100%, 0.05));
+  transition: background-color 0.25s ease-out;
+}
