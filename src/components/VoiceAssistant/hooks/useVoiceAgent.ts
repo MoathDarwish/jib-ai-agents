@@ -39,14 +39,13 @@ export interface VoiceAgentInterface {
 
 const API_KEY = import.meta.env.VITE_HAMSA_API_KEY || "";
 const AGENT_ID = import.meta.env.VITE_AGENT_ID || "";
+const PROD_API_URL = "https://api.tryhamsa.com";
+const DEV_API_URL = "https://api-dev.tryhamsa.com";
+const MAX_START_ATTEMPTS = 3;
 
-// Singleton instance of the voice agent
 let singletonAgent: HamsaVoiceAgent | null = null;
 let singletonAgentOptions: { apiKey: string; apiEnv?: "dev" | "prod" } | null = null;
 
-/**
- * Converts AgentTool to SDK Tool format
- */
 const convertAgentToolsToSDKTools = (agentTools?: AgentTool[]) => {
   if (!agentTools) return;
 
@@ -60,10 +59,16 @@ const convertAgentToolsToSDKTools = (agentTools?: AgentTool[]) => {
   }));
 };
 
-/**
- * Retrieves the singleton instance of HamsaVoiceAgent.
- */
-const getAgentInstance = ({ apiKey, apiEnv }: { apiKey: string; apiEnv: "dev" | "prod" }): HamsaVoiceAgent => {
+const getApiUrl = (apiEnv: "dev" | "prod") =>
+  apiEnv === "prod" ? PROD_API_URL : DEV_API_URL;
+
+const getAgentInstance = ({
+  apiKey,
+  apiEnv
+}: {
+  apiKey: string;
+  apiEnv: "dev" | "prod";
+}): HamsaVoiceAgent => {
   if (
     !singletonAgent ||
     !singletonAgentOptions ||
@@ -72,9 +77,9 @@ const getAgentInstance = ({ apiKey, apiEnv }: { apiKey: string; apiEnv: "dev" | 
   ) {
     const options =
       apiEnv === "prod"
-        ? { debug: true }
+        ? { API_URL: PROD_API_URL, debug: true }
         : {
-            API_URL: "https://api-dev.tryhamsa.com",
+            API_URL: DEV_API_URL,
             LIVEKIT_URL: "wss://rtc.tryhamsa.com",
             debug: true
           };
@@ -82,6 +87,69 @@ const getAgentInstance = ({ apiKey, apiEnv }: { apiKey: string; apiEnv: "dev" | 
     singletonAgentOptions = { apiKey, apiEnv };
   }
   return singletonAgent;
+};
+
+const decodeRoomNameFromToken = (token: string): string | null => {
+  try {
+    const payloadPart = token.split(".")[1];
+    if (!payloadPart) return null;
+    const normalized = payloadPart.replace(/-/g, "+").replace(/_/g, "/");
+    const payload = JSON.parse(atob(normalized)) as {
+      video?: { room?: string };
+    };
+    return payload.video?.room ?? null;
+  } catch {
+    return null;
+  }
+};
+
+const forceCleanupRoom = async ({
+  apiKey,
+  apiEnv,
+  roomName
+}: {
+  apiKey: string;
+  apiEnv: "dev" | "prod";
+  roomName: string;
+}) => {
+  const apiUrl = getApiUrl(apiEnv);
+  const headers = {
+    Authorization: `Token ${apiKey}`,
+    "Content-Type": "application/json"
+  };
+
+  try {
+    await fetch(`${apiUrl}/v1/voice-agents/conversation/${roomName}/terminate`, {
+      method: "GET",
+      headers: { Authorization: headers.Authorization }
+    });
+  } catch {
+    // Best-effort cleanup.
+  }
+
+  try {
+    await fetch(`${apiUrl}/v1/voice-agents/room/destroy`, {
+      method: "DELETE",
+      headers,
+      body: JSON.stringify({ roomName })
+    });
+  } catch {
+    // Best-effort cleanup.
+  }
+};
+
+const ensureMicrophonePermission = async () => {
+  const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  // Release immediately so the SDK can acquire the mic cleanly.
+  for (const track of micStream.getTracks()) track.stop();
+};
+
+const isRetryableStartError = (error: unknown) => {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    /failed to fetch|network|timeout|econnreset|temporarily/i.test(message) &&
+    !/concurrency/i.test(message)
+  );
 };
 
 const useVoiceAgent = ({
@@ -99,82 +167,191 @@ const useVoiceAgent = ({
   const [audioTrackRef, setAudioTrackRef] = useState<TrackReference | undefined>();
 
   const callInProgressRef = useRef<boolean>(false);
-  const localAudioStreamRef = useRef<MediaStream | null>(null);
+  const isCallActiveRef = useRef<boolean>(false);
   const eventListenersAttachedRef = useRef<boolean>(false);
+  const resolvedApiKey = apiKey || API_KEY;
 
-  const agent = getAgentInstance({ apiKey: apiKey || API_KEY, apiEnv });
+  const agent = getAgentInstance({ apiKey: resolvedApiKey, apiEnv });
 
-  const stopLocalAudioStream = () => {
-    if (localAudioStreamRef.current) {
-      for (const track of localAudioStreamRef.current.getTracks()) track.stop();
-      localAudioStreamRef.current = null;
-    }
-  };
+  const resetCallUi = useCallback(() => {
+    isCallActiveRef.current = false;
+    setIsCallActive(false);
+    setIsInitializing(false);
+    setAgentState("idle");
+    setRemoteAudioStream(undefined);
+    setAudioTrackRef(undefined);
+    callInProgressRef.current = false;
+  }, []);
 
-  const startCall = useCallback(async (overrideAgentId?: string) => {
-    if (isCallActive || callInProgressRef.current) {
-      console.warn("A call is already active or in the process of starting.");
-      return;
-    }
-
-    callInProgressRef.current = true;
-
+  const endCall = useCallback(() => {
     try {
-      const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      localAudioStreamRef.current = micStream;
+      agent.end();
     } catch (error_) {
-      console.error("Microphone access denied:", error_);
-      toast.error("Please grant microphone access to start the call.");
-      callInProgressRef.current = false;
-      return;
+      console.error("Failed to end agent:", error_);
+    } finally {
+      resetCallUi();
     }
+  }, [agent, resetCallUi]);
 
-    try {
+  const startAgentWithRecovery = useCallback(
+    async (selectedAgentId: string) => {
+      const activeAgent = getAgentInstance({
+        apiKey: resolvedApiKey,
+        apiEnv
+      });
+
+      let capturedRoomName: string | null = null;
+      let startError: Error | undefined;
+      const originalFetch = window.fetch.bind(window);
+
+      const onTransientError = (err: Error) => {
+        startError = err;
+      };
+
+      window.fetch = async (...args: Parameters<typeof fetch>) => {
+        const response = await originalFetch(...args);
+        try {
+          const requestUrl =
+            typeof args[0] === "string"
+              ? args[0]
+              : args[0] instanceof URL
+                ? args[0].toString()
+                : args[0].url;
+
+          if (requestUrl.includes("/participant-token") && response.ok) {
+            const clone = response.clone();
+            const json = (await clone.json()) as {
+              data?: { liveKitAccessToken?: string };
+            };
+            const token = json.data?.liveKitAccessToken;
+            if (token) {
+              capturedRoomName = decodeRoomNameFromToken(token);
+            }
+          }
+        } catch {
+          // Ignore token parse failures.
+        }
+        return response;
+      };
+
+      activeAgent.on("error", onTransientError);
+
+      try {
+        await activeAgent.start({
+          agentId: selectedAgentId,
+          voiceEnablement,
+          tools: convertAgentToolsToSDKTools(tools),
+          preferHeadphonesForIosDevices: true,
+          connectionDelay: {
+            android: 3000,
+            ios: 500,
+            default: 1000
+          },
+          disableWakeLock: false
+        });
+
+        // SDK may emit "error" without rejecting when listeners exist.
+        await new Promise((resolve) => window.setTimeout(resolve, 150));
+        if (startError) {
+          throw startError;
+        }
+      } catch (error_) {
+        if (capturedRoomName) {
+          await forceCleanupRoom({
+            apiKey: resolvedApiKey,
+            apiEnv,
+            roomName: capturedRoomName
+          });
+        }
+        try {
+          activeAgent.end();
+        } catch {
+          // Ignore cleanup errors.
+        }
+        throw error_;
+      } finally {
+        activeAgent.off("error", onTransientError);
+        window.fetch = originalFetch;
+      }
+    },
+    [apiEnv, resolvedApiKey, tools, voiceEnablement]
+  );
+
+  const startCall = useCallback(
+    async (overrideAgentId?: string) => {
+      if (isCallActiveRef.current || callInProgressRef.current) {
+        console.warn("A call is already active or in the process of starting.");
+        return;
+      }
+
+      const selectedAgentId = overrideAgentId || agentId || AGENT_ID;
+      if (!resolvedApiKey || !selectedAgentId) {
+        toast.error("Missing API key or agent ID.");
+        return;
+      }
+
+      callInProgressRef.current = true;
       setIsInitializing(true);
       setError(undefined);
       setAgentState("loading");
-      setIsCallActive(true);
 
-      await agent.start({
-        agentId: overrideAgentId || agentId || AGENT_ID,
-        voiceEnablement,
-        tools: convertAgentToolsToSDKTools(tools),
-        preferHeadphonesForIosDevices: true,
-        connectionDelay: {
-          android: 3000,
-          ios: 500,
-          default: 1000
-        },
-        disableWakeLock: false
-      });
+      try {
+        await ensureMicrophonePermission();
+      } catch (error_) {
+        console.error("Microphone access denied:", error_);
+        toast.error("Please grant microphone access to start the call.");
+        resetCallUi();
+        return;
+      }
 
-      console.log("Agent started successfully.");
-    } catch (error_) {
-      console.error("Failed to start agent:", error_);
-      setError("Failed to start voice agent. Please try again.");
-    } finally {
-      setIsInitializing(false);
-      callInProgressRef.current = false;
-    }
-  }, [isCallActive, agent, agentId, tools, voiceEnablement]);
+      let lastError: unknown;
 
-  const endCall = useCallback(() => {
-    if (!isCallActive) {
-      console.warn("No active call to end.");
-      return;
-    }
+      for (let attempt = 1; attempt <= MAX_START_ATTEMPTS; attempt += 1) {
+        try {
+          isCallActiveRef.current = true;
+          setIsCallActive(true);
 
-    try {
-      agent.end();
-      setIsCallActive(false);
-      setAgentState("idle");
-      stopLocalAudioStream();
-      console.log("Agent ended successfully.");
-    } catch (error_) {
-      console.error("Failed to end agent:", error_);
-      setError("Failed to end voice agent. Please try again.");
-    }
-  }, [isCallActive, agent]);
+          await startAgentWithRecovery(selectedAgentId);
+          console.log("Agent started successfully.");
+          setIsInitializing(false);
+          callInProgressRef.current = false;
+          return;
+        } catch (error_) {
+          lastError = error_;
+          console.error(`Failed to start agent (attempt ${attempt}):`, error_);
+          isCallActiveRef.current = false;
+          setIsCallActive(false);
+
+          const message =
+            error_ instanceof Error ? error_.message : "Failed to start voice agent.";
+
+          if (/concurrency/i.test(message)) {
+            toast.error(
+              "Another call is still active. Please wait a moment, then try again."
+            );
+            break;
+          }
+
+          if (attempt < MAX_START_ATTEMPTS && isRetryableStartError(error_)) {
+            toast.message(`Connection issue, retrying (${attempt}/${MAX_START_ATTEMPTS})...`);
+            await new Promise((resolve) => window.setTimeout(resolve, 700 * attempt));
+            continue;
+          }
+
+          break;
+        }
+      }
+
+      const finalMessage =
+        lastError instanceof Error
+          ? lastError.message
+          : "Failed to start voice agent. Please try again.";
+      setError(finalMessage);
+      toast.error(finalMessage);
+      resetCallUi();
+    },
+    [agentId, resetCallUi, resolvedApiKey, startAgentWithRecovery]
+  );
 
   const handleAgentEvents = useCallback(() => {
     if (eventListenersAttachedRef.current) {
@@ -190,11 +367,7 @@ const useVoiceAgent = ({
 
     const onCallEnded = () => {
       console.log("Conversation has ended!");
-      setAgentState("idle");
-      setIsCallActive(false);
-      stopLocalAudioStream();
-      setRemoteAudioStream(undefined);
-      setAudioTrackRef(undefined);
+      resetCallUi();
     };
 
     const onCallPaused = () => {
@@ -227,21 +400,22 @@ const useVoiceAgent = ({
 
     const onClosed = () => {
       console.log("Conversation was closed.");
-      setAgentState("idle");
-      setIsCallActive(false);
-      stopLocalAudioStream();
-      setRemoteAudioStream(undefined);
-      setAudioTrackRef(undefined);
+      resetCallUi();
     };
 
     const onError = (e: Error) => {
       console.error("Error was received:", e);
-      setError("An error occurred with the voice agent. Please try again.");
-      setAgentState("idle");
-      setIsCallActive(false);
-      stopLocalAudioStream();
-      setRemoteAudioStream(undefined);
-      setAudioTrackRef(undefined);
+      const message = e?.message || "An error occurred with the voice agent.";
+      setError(message);
+      if (/concurrency/i.test(message)) {
+        toast.error(
+          "Call limit reached. Please wait a moment for the previous call to finish, then try again."
+        );
+      } else if (!callInProgressRef.current) {
+        // Avoid duplicate toasts while startCall handles in-progress failures.
+        toast.error(message);
+      }
+      resetCallUi();
     };
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -289,17 +463,38 @@ const useVoiceAgent = ({
       agent.off("trackSubscribed", onTrackSubscribed);
       eventListenersAttachedRef.current = false;
     };
-  }, [agent]);
+  }, [agent, resetCallUi]);
 
   useEffect(() => {
     const cleanup = handleAgentEvents();
 
+    const handlePageExit = () => {
+      if (isCallActiveRef.current) {
+        try {
+          agent.end();
+        } catch {
+          // Ignore unload cleanup failures.
+        }
+      }
+    };
+
+    window.addEventListener("pagehide", handlePageExit);
+    window.addEventListener("beforeunload", handlePageExit);
+
     return () => {
       cleanup?.();
-      agent.end();
-      stopLocalAudioStream();
+      window.removeEventListener("pagehide", handlePageExit);
+      window.removeEventListener("beforeunload", handlePageExit);
+      if (isCallActiveRef.current) {
+        try {
+          agent.end();
+        } catch {
+          // Ignore unmount cleanup failures.
+        }
+      }
+      resetCallUi();
     };
-  }, [handleAgentEvents, agent]);
+  }, [handleAgentEvents, agent, resetCallUi]);
 
   return {
     agentState,
